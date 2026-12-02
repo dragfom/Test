@@ -3666,7 +3666,7 @@ static int32_t finalizeToOutput(const ApexOutMesh& raw, float creaseDeg, bool ce
 
 }
 
-QORCUT_EXPORT int32_t   qorcut_version_code()      { return 8100; }
+QORCUT_EXPORT int32_t   qorcut_version_code()      { return 8200; }
 QORCUT_EXPORT int32_t   qorcut_max_in_tris()       { return 2000000; }
 QORCUT_EXPORT void      qorcut_set_max_threads(int32_t n) { (void)n; }
 
@@ -4092,73 +4092,95 @@ struct SmallPoly {
     int8_t canonSign;
     int32_t count;
     AABBf box;
-    HPoint256 sVerts[16];
+    int32_t sVerts[16];
     int32_t sEdges[16];
-    std::vector<HPoint256> hVerts;
+    std::vector<int32_t> hVerts;
     std::vector<int32_t> hEdges;
 
     inline void clear() { count = 0; hVerts.clear(); hEdges.clear(); }
-    inline const HPoint256& vert(int i) const { return (count <= 16 && hVerts.empty()) ? sVerts[i] : hVerts[i]; }
+    inline int32_t vidx(int i) const { return (count <= 16 && hVerts.empty()) ? sVerts[i] : hVerts[i]; }
     inline int32_t edge(int i) const { return (count <= 16 && hEdges.empty()) ? sEdges[i] : hEdges[i]; }
-    inline void push(const HPoint256& v, int32_t ep) {
+    inline void push(int32_t vi, int32_t ep) {
         if (hVerts.empty()) {
-            if (count < 16) { sVerts[count] = v; sEdges[count] = ep; count++; return; }
+            if (count < 16) { sVerts[count] = vi; sEdges[count] = ep; count++; return; }
             hVerts.assign(sVerts, sVerts + 16);
             hEdges.assign(sEdges, sEdges + 16);
         }
-        hVerts.push_back(v); hEdges.push_back(ep); count++;
+        hVerts.push_back(vi); hEdges.push_back(ep); count++;
     }
-    inline void recomputeBox() {
+    inline void recomputeBox(const std::vector<HPoint256>& vpool) {
         box = AABBf::empty();
         for (int i = 0; i < count; ++i) {
-            const auto& v = vert(i);
+            const auto& v = vpool[vidx(i)];
             box.expand((float)v.fx, (float)v.fy, (float)v.fz);
         }
     }
 };
 
-static inline void splitSmallPoly(const SmallPoly& poly, int32_t splitPlaneId, const std::vector<Plane26>& planes,
-                                  SmallPoly& front, SmallPoly& back, bool& hf, bool& hb) {
+static inline int splitSmallPolyInPlace(SmallPoly& poly, int32_t splitPlaneId,
+                                        const std::vector<Plane26>& planes,
+                                        std::vector<HPoint256>& vpool,
+                                        SmallPoly& backOut) {
     const Plane26& sp = planes[splitPlaneId];
     int n = poly.count;
     int stackS[64]; std::vector<int> heapS; int* signs = stackS;
     if (n > 64) { heapS.resize(n); signs = heapS.data(); }
     bool anyPos = false, anyNeg = false;
     for (int i = 0; i < n; ++i) {
-        int s = classifyHPoint(poly.vert(i), sp);
+        int s = classifyHPoint(vpool[poly.vidx(i)], sp);
         signs[i] = s;
         if (s > 0) anyPos = true;
         else if (s < 0) anyNeg = true;
     }
-    if (!anyNeg) { hf = true; hb = false; front = poly; return; }
-    if (!anyPos) { hf = false; hb = true; back = poly; return; }
-    hf = true; hb = true;
+    if (!anyNeg || !anyPos) return 0;
+
+    SmallPoly front;
     front.planeId = poly.planeId; front.canonId = poly.canonId; front.canonSign = poly.canonSign; front.clear();
-    back.planeId  = poly.planeId; back.canonId  = poly.canonId; back.canonSign  = poly.canonSign; back.clear();
+    backOut.planeId = poly.planeId; backOut.canonId = poly.canonId; backOut.canonSign = poly.canonSign; backOut.clear();
     const Plane26& baseP = planes[poly.planeId];
     for (int i = 0; i < n; ++i) {
         int j = (i + 1 == n) ? 0 : i + 1;
         int si = signs[i], sj = signs[j];
+        int32_t vi = poly.vidx(i);
         int32_t ep = poly.edge(i);
         if (si > 0) {
-            front.push(poly.vert(i), ep);
+            front.push(vi, ep);
             if (sj < 0) {
                 HPoint256 inter = intersectPlanes(baseP, planes[ep], sp);
-                if (inter.valid) { front.push(inter, splitPlaneId); back.push(inter, ep); }
+                if (inter.valid) {
+                    int32_t nid = (int32_t)vpool.size();
+                    vpool.push_back(inter);
+                    front.push(nid, splitPlaneId);
+                    backOut.push(nid, ep);
+                }
             }
         } else if (si < 0) {
-            back.push(poly.vert(i), ep);
+            backOut.push(vi, ep);
             if (sj > 0) {
                 HPoint256 inter = intersectPlanes(baseP, planes[ep], sp);
-                if (inter.valid) { back.push(inter, splitPlaneId); front.push(inter, ep); }
+                if (inter.valid) {
+                    int32_t nid = (int32_t)vpool.size();
+                    vpool.push_back(inter);
+                    backOut.push(nid, splitPlaneId);
+                    front.push(nid, ep);
+                }
             }
         } else {
-            front.push(poly.vert(i), sj < 0 ? splitPlaneId : ep);
-            back.push(poly.vert(i),  sj > 0 ? splitPlaneId : ep);
+            front.push(vi, sj < 0 ? splitPlaneId : ep);
+            backOut.push(vi, sj > 0 ? splitPlaneId : ep);
         }
     }
-    if (front.count < 3) hf = false; else front.recomputeBox();
-    if (back.count < 3)  hb = false; else back.recomputeBox();
+    bool hf = front.count >= 3;
+    bool hb = backOut.count >= 3;
+    if (hf && hb) {
+        front.recomputeBox(vpool);
+        backOut.recomputeBox(vpool);
+        poly = std::move(front);
+        return 2;
+    }
+    if (hf) { front.recomputeBox(vpool); poly = std::move(front); return 0; }
+    if (hb) { backOut.recomputeBox(vpool); poly = std::move(backOut); return 0; }
+    return -1;
 }
 
 struct PlaneKey {
@@ -4516,7 +4538,7 @@ static void stitchSeamTJunctions(qorcut_apex::ApexOutMesh& out, double halfExt) 
             }
         }
     }
-    if (opens.empty() || opens.size() > 6000 || bndVerts.size() > 6000) return;
+    if (opens.empty() || opens.size() > 1200 || bndVerts.size() > 1200) return;
 
     std::vector<float> bvx(bndVerts.size()), bvy(bndVerts.size()), bvz(bndVerts.size());
     for (size_t i = 0; i < bndVerts.size(); ++i) {
@@ -4894,8 +4916,10 @@ static void runPlaneBSP(
         const std::unordered_map<int32_t, std::vector<EdgeInfo>>& copBndOth
     ) {
         int32_t nT = (int32_t)dirtySelf.size();
-        std::vector<SmallPoly> cur, nxt;
-        cur.reserve(32); nxt.reserve(32);
+        std::vector<SmallPoly> cur;
+        std::vector<HPoint256> vpool;
+        cur.reserve(64);
+        vpool.reserve(256);
 
         for (int32_t t = 0; t < nT; ++t) {
             if (!dirtySelf[t]) continue;
@@ -4911,15 +4935,19 @@ static void runPlaneBSP(
             int32_t ep1 = (int32_t)planes.size(); planes.push_back(makeEdgePlane(v1, v2, tp));
             int32_t ep2 = (int32_t)planes.size(); planes.push_back(makeEdgePlane(v2, v0, tp));
 
-            SmallPoly init;
-            init.planeId = pid; init.canonId = cid; init.canonSign = csgn; init.clear();
+            vpool.clear();
             auto makeHP = [](IPos26 p) -> HPoint256 {
                 return {Int256::fromI64(p.x), Int256::fromI64(p.y), Int256::fromI64(p.z), Int256::fromI64(1),
                         (double)p.x, (double)p.y, (double)p.z, 0.0, true};
             };
-            init.push(makeHP(v0), ep0); init.push(makeHP(v1), ep1); init.push(makeHP(v2), ep2);
-            init.recomputeBox();
-            cur.clear(); cur.push_back(init);
+            vpool.push_back(makeHP(v0));
+            vpool.push_back(makeHP(v1));
+            vpool.push_back(makeHP(v2));
+            SmallPoly init;
+            init.planeId = pid; init.canonId = cid; init.canonSign = csgn; init.clear();
+            init.push(0, ep0); init.push(1, ep1); init.push(2, ep2);
+            init.recomputeBox(vpool);
+            cur.clear(); cur.push_back(std::move(init));
 
             bool hasCoplanar = false;
             std::vector<int32_t> copOthTris;
@@ -4933,36 +4961,25 @@ static void runPlaneBSP(
                 for (auto& g : splitGrps) if (g.ocid == ocid) { g.box.expand(boxOth[ot]); found = true; break; }
                 if (!found) splitGrps.push_back({ocid, tPlaneOth[ot], boxOth[ot]});
             }
+            auto applySplitPlaneInPlace = [&](int32_t splitPid, const AABBf& sbox) {
+                size_t sz = cur.size();
+                for (size_t k = 0; k < sz; ++k) {
+                    if (cur[k].count < 3 || !cur[k].box.overlaps(sbox)) continue;
+                    SmallPoly backP;
+                    int r = splitSmallPolyInPlace(cur[k], splitPid, planes, vpool, backP);
+                    if (r == 2) cur.push_back(std::move(backP));
+                    else if (r == -1) cur[k].count = 0;
+                }
+            };
             for (const auto& sg : splitGrps) {
                 const Plane26& opP = planes[sg.opid];
                 if (opP.nx == 0 && opP.ny == 0 && opP.nz == 0) continue;
-                nxt.clear();
-                for (const auto& p : cur) {
-                    if (!p.box.overlaps(sg.box)) { nxt.push_back(p); continue; }
-                    SmallPoly f, b; bool hf = false, hb = false;
-                    splitSmallPoly(p, sg.opid, planes, f, b, hf, hb);
-                    if (hf) nxt.push_back(f);
-                    if (hb) nxt.push_back(b);
-                }
-                cur.swap(nxt);
-                if (cur.empty()) break;
+                applySplitPlaneInPlace(sg.opid, sg.box);
             }
-
             if (hasCoplanar && !cur.empty()) {
                 auto itB = copBndOth.find(cid);
                 if (itB != copBndOth.end()) {
-                    for (const auto& eb : itB->second) {
-                        nxt.clear();
-                        for (const auto& p : cur) {
-                            if (!p.box.overlaps(eb.box)) { nxt.push_back(p); continue; }
-                            SmallPoly f, b; bool hf = false, hb = false;
-                            splitSmallPoly(p, eb.edgePlaneId, planes, f, b, hf, hb);
-                            if (hf) nxt.push_back(f);
-                            if (hb) nxt.push_back(b);
-                        }
-                        cur.swap(nxt);
-                        if (cur.empty()) break;
-                    }
+                    for (const auto& eb : itB->second) applySplitPlaneInPlace(eb.edgePlaneId, eb.box);
                 }
             }
 
@@ -4991,7 +5008,10 @@ static void runPlaneBSP(
             for (const auto& p : cur) {
                 if (p.count < 3) continue;
                 double mx = 0, my = 0, mz = 0;
-                for (int i = 0; i < p.count; ++i) { mx += p.vert(i).fx; my += p.vert(i).fy; mz += p.vert(i).fz; }
+                for (int i = 0; i < p.count; ++i) {
+                    const auto& vv = vpool[p.vidx(i)];
+                    mx += vv.fx; my += vv.fy; mz += vv.fz;
+                }
                 double invN = 1.0 / (double)p.count;
                 mx *= invN; my *= invN; mz *= invN;
 
@@ -5016,30 +5036,33 @@ static void runPlaneBSP(
 
                 bool keep = false, flip = false;
                 if (copMatch != 0) {
-                    if (op == 0) { if (copMatch == 1 && isMeshA) keep = true; }
-                    else if (op == 1) { if (copMatch == -1 && isMeshA) keep = true; }
+                    if (op == 0) { if (copMatch == -1 && isMeshA) keep = true; }
+                    else if (op == 1) { if (copMatch == 1 && isMeshA) keep = true; }
                     else { if (copMatch == 1 && isMeshA) keep = true; }
                 } else {
                     bool inside = isPointInsideBVH4(mx, my, mz, qOth, trisOth, boxOth, bvhOth, coneOth);
-                    if (op == 0) keep = !inside;
-                    else if (op == 1) { if (isMeshA) keep = !inside; else { keep = inside; flip = true; } }
+                    if (op == 0) { if (isMeshA) keep = !inside; else { keep = inside; flip = true; } }
+                    else if (op == 1) keep = !inside;
                     else keep = inside;
                 }
 
                 if (keep) {
-                    float axf = (float)(p.vert(0).fx * invScale + cx);
-                    float ayf = (float)(p.vert(0).fy * invScale + cy);
-                    float azf = (float)(p.vert(0).fz * invScale + cz);
-                    float au, av; evalUV(p.vert(0), au, av);
+                    const auto& vp0 = vpool[p.vidx(0)];
+                    float axf = (float)(vp0.fx * invScale + cx);
+                    float ayf = (float)(vp0.fy * invScale + cy);
+                    float azf = (float)(vp0.fz * invScale + cz);
+                    float au, av; evalUV(vp0, au, av);
                     for (int k = 1; k + 1 < p.count; ++k) {
-                        float bxf = (float)(p.vert(k).fx * invScale + cx);
-                        float byf = (float)(p.vert(k).fy * invScale + cy);
-                        float bzf = (float)(p.vert(k).fz * invScale + cz);
-                        float bu, bv; evalUV(p.vert(k), bu, bv);
-                        float cxf = (float)(p.vert(k+1).fx * invScale + cx);
-                        float cyf = (float)(p.vert(k+1).fy * invScale + cy);
-                        float czf = (float)(p.vert(k+1).fz * invScale + cz);
-                        float cu, cv; evalUV(p.vert(k+1), cu, cv);
+                        const auto& vpk = vpool[p.vidx(k)];
+                        const auto& vpk1 = vpool[p.vidx(k + 1)];
+                        float bxf = (float)(vpk.fx * invScale + cx);
+                        float byf = (float)(vpk.fy * invScale + cy);
+                        float bzf = (float)(vpk.fz * invScale + cz);
+                        float bu, bv; evalUV(vpk, bu, bv);
+                        float cxf = (float)(vpk1.fx * invScale + cx);
+                        float cyf = (float)(vpk1.fy * invScale + cy);
+                        float czf = (float)(vpk1.fz * invScale + cz);
+                        float cu, cv; evalUV(vpk1, cu, cv);
                         emitTriW(axf, ayf, azf, au, av, bxf, byf, bzf, bu, bv, cxf, cyf, czf, cu, cv, matId, flip);
                     }
                 }
@@ -5093,8 +5116,8 @@ static void runPlaneBSP(
             }
             bool inside = (compInside[r] == 1);
             bool keep = false, flip = false;
-            if (op == 0) keep = !inside;
-            else if (op == 1) { if (isMeshA) keep = !inside; else { keep = inside; flip = true; } }
+            if (op == 0) { if (isMeshA) keep = !inside; else { keep = inside; flip = true; } }
+            else if (op == 1) keep = !inside;
             else keep = inside;
             if (keep) {
                 uint32_t i0 = trisSelf[3*t], i1 = trisSelf[3*t+1], i2 = trisSelf[3*t+2];
