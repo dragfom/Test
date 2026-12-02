@@ -1,0 +1,38 @@
+name: Build Qorcut WASM
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'qorcut_core.cpp'
+      - '.github/workflows/build-qorcut.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Emscripten
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: latest
+
+      - name: Build WASM
+        run: |
+          em++ -O3 -flto -std=c++20 -msimd128 -fno-exceptions -fno-rtti -sSTANDALONE_WASM=1 -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=4194304 -sSTACK_SIZE=2097152 --no-entry qorcut_core.cpp -o qorcut_core.wasm
+          if command -v wasm-opt >/dev/null 2>&1; then wasm-opt -O3 --enable-simd --strip-debug --strip-producers qorcut_core.wasm -o qorcut_core.wasm; fi
+          ls -lh qorcut_core.wasm
+
+      - name: Commit WASM
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add qorcut_core.wasm
+          git diff --staged --quiet || (git commit -m "Build Qorcut-Plane v8.1 WASM" && git push)
+          
